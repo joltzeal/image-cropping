@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>自定义网格图片裁剪打包工具</title>
+    <!-- 引入 Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- 引入 JSZip 库用于客户端生成 ZIP 文件 -->
+    <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+    <!-- 引入 Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    
+    <!-- 引入 Firebase CDN (保留用于兼容性，但在 Vercel 上会自动跳过) -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Vercel 兼容性处理: 检查是否存在环境变量
+        // 在本地或 Vercel 部署时，__firebase_config 通常不存在，脚本会自动跳过初始化
+        try {
+            if (typeof __firebase_config !== 'undefined') {
+                const firebaseConfig = JSON.parse(__firebase_config);
+                const app = initializeApp(firebaseConfig);
+                const auth = getAuth(app);
+                const db = getFirestore(app);
+
+                // 登录逻辑
+                const authenticate = async () => {
+                    try {
+                        if (typeof __initial_auth_token !== 'undefined') {
+                            await signInWithCustomToken(auth, __initial_auth_token);
+                        } else {
+                            await signInAnonymously(auth);
+                        }
+                        window.CURRENT_USER_ID = auth.currentUser?.uid || 'anonymous';
+                        const userInfoEl = document.getElementById('user-info');
+                        if (userInfoEl) userInfoEl.textContent = `User ID: ${window.CURRENT_USER_ID}`;
+                    } catch (error) {
+                        console.error("Firebase Auth Error:", error);
+                    }
+                };
+                authenticate();
+            } else {
+                console.log("Running in standalone mode (Vercel/Local). Firebase skipped.");
+            }
+        } catch (e) {
+            console.log("Firebase initialization skipped for standalone deployment.");
+        }
+    </script>
+    
+    <style>
+        /* 自定义样式 */
+        #drop-area {
+            transition: all 0.3s ease;
+            cursor: pointer;
+            outline: 2px dashed theme('colors.indigo.400');
+            outline-offset: -10px;
+        }
+        #drop-area.highlight {
+            background-color: theme('colors.indigo.50');
+            outline-color: theme('colors.indigo.600');
+        }
+        /* 预览容器，确保 canvas 绝对定位在 img 之上 */
+        .preview-container {
+            position: relative;
+            display: inline-block;
+            line-height: 0; /* 防止图片底部留白 */
+        }
+        #image-preview {
+            max-width: 100%;
+            height: auto;
+            display: block;
+            border: 1px solid #e5e7eb;
+        }
+        #grid-overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none; /* 让点击穿透到图片 */
+            z-index: 10;
+        }
+        .lucide {
+            width: 20px;
+            height: 20px;
+            display: inline-block;
+        }
+        /* 输入框样式优化 */
+        .input-group label {
+            font-size: 0.75rem;
+            color: #6b7280;
+            margin-bottom: 0.25rem;
+            display: block;
+        }
+        .input-group input {
+            font-size: 0.875rem;
+        }
+    </style>
+</head>
+<body class="bg-gray-50 min-h-screen p-4 md:p-8 flex items-center justify-center">
+
+    <div class="w-full max-w-5xl bg-white p-6 md:p-10 rounded-xl shadow-2xl space-y-8">
+        <header class="text-center">
+            <h1 class="text-3xl md:text-4xl font-extrabold text-gray-900 mb-2">自定义网格裁剪 & 边距去除</h1>
+            <p class="text-gray-500">上传图片 -> 设置边距去除多余空白 -> 预览网格 -> 打包下载</p>
+            <p id="user-info" class="text-xs text-gray-400 mt-2"></p>
+        </header>
+
+        <!-- 1. 文件上传区域 -->
+        <div id="drop-area" class="p-8 rounded-lg text-center bg-white hover:bg-indigo-50 transition border border-transparent">
+            <input type="file" id="fileInput" accept="image/*" class="hidden">
+            <i data-lucide="image" class="lucide mx-auto w-12 h-12 text-indigo-500"></i>
+            <p class="mt-2 text-sm text-gray-600 font-semibold">拖拽图片到此处，或点击上传</p>
+            <p class="text-xs text-gray-400">支持 JPG, PNG, WEBP 等常见格式</p>
+        </div>
+
+        <!-- 2. 预览和操作区域 -->
+        <div id="processing-area" class="hidden flex flex-col lg:flex-row gap-8">
+            
+            <!-- 左侧：预览区域 -->
+            <div class="flex-1 flex flex-col items-center">
+                <h2 class="text-lg font-semibold text-gray-800 mb-2">实时预览</h2>
+                <p class="text-xs text-gray-500 mb-4">绿色线为切割线，灰色区域为裁剪掉的边缘</p>
+                
+                <div class="preview-container shadow-lg rounded-lg overflow-hidden bg-gray-100">
+                    <img id="image-preview" src="" alt="上传图片预览">
+                    <canvas id="grid-overlay"></canvas>
+                </div>
+                <p id="file-info" class="text-xs text-gray-400 mt-2 text-center font-mono"></p>
+            </div>
+
+            <!-- 右侧：设置区域 -->
+            <div class="w-full lg:w-80 flex flex-col gap-6">
+                
+                <!-- 边距设置 -->
+                <div class="bg-gray-50 p-4 rounded-lg border border-gray-200">
+                    <h3 class="text-sm font-bold text-gray-700 mb-3 flex items-center">
+                        <i data-lucide="crop" class="mr-2 w-4 h-4"></i> 去除边缘空白 (像素 px)
+                    </h3>
+                    <div class="grid grid-cols-2 gap-3">
+                        <div class="input-group">
+                            <label>上边距 (Top)</label>
+                            <input type="number" id="marginTop" value="0" min="0" class="block w-full rounded border-gray-300 p-2 border focus:ring-indigo-500">
+                        </div>
+                        <div class="input-group">
+                            <label>下边距 (Bottom)</label>
+                            <input type="number" id="marginBottom" value="0" min="0" class="block w-full rounded border-gray-300 p-2 border focus:ring-indigo-500">
+                        </div>
+                        <div class="input-group">
+                            <label>左边距 (Left)</label>
+                            <input type="number" id="marginLeft" value="0" min="0" class="block w-full rounded border-gray-300 p-2 border focus:ring-indigo-500">
+                        </div>
+                        <div class="input-group">
+                            <label>右边距 (Right)</label>
+                            <input type="number" id="marginRight" value="0" min="0" class="block w-full rounded border-gray-300 p-2 border focus:ring-indigo-500">
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 网格设置 -->
+                <div class="bg-indigo-50 p-4 rounded-lg border border-indigo-200">
+                    <h3 class="text-sm font-bold text-indigo-800 mb-3 flex items-center">
+                        <i data-lucide="grid" class="mr-2 w-4 h-4"></i> 网格切分
+                    </h3>
+                    <div class="grid grid-cols-2 gap-3 mb-2">
+                        <div class="input-group">
+                            <label>列数 (Columns)</label>
+                            <input type="number" id="colInput" value="7" min="1" class="block w-full rounded border-indigo-300 p-2 border focus:ring-indigo-500">
+                        </div>
+                        <div class="input-group">
+                            <label>行数 (Rows)</label>
+                            <input type="number" id="rowInput" value="4" min="1" class="block w-full rounded border-indigo-300 p-2 border focus:ring-indigo-500">
+                        </div>
+                    </div>
+                    <p class="text-xs text-indigo-600 mt-2">
+                        预计生成: <span id="total-count" class="font-bold text-lg">28</span> 张图片
+                    </p>
+                    <p class="text-xs text-indigo-600 mt-1">
+                        单张尺寸: <span id="cell-size" class="font-mono">-- x --</span> px
+                    </p>
+                </div>
+
+                <!-- 操作按钮 -->
+                <button id="processBtn" 
+                        class="w-full flex items-center justify-center px-6 py-4 border border-transparent text-lg font-medium rounded-lg shadow-sm text-white bg-green-600 hover:bg-green-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-green-500 transition disabled:opacity-50 disabled:cursor-not-allowed mt-auto">
+                    <i data-lucide="download" class="lucide mr-2"></i>
+                    裁剪并下载 ZIP
+                </button>
+
+                <!-- 状态信息 -->
+                <div id="status-message" class="hidden p-3 rounded text-sm text-center"></div>
+            </div>
+        </div>
+
+    </div>
+
+    <script>
+        // DOM Elements
+        const fileInput = document.getElementById('fileInput');
+        const dropArea = document.getElementById('drop-area');
+        const previewImg = document.getElementById('image-preview');
+        const overlayCanvas = document.getElementById('grid-overlay');
+        const processBtn = document.getElementById('processBtn');
+        const statusMessage = document.getElementById('status-message');
+        const processingArea = document.getElementById('processing-area');
+        const fileInfo = document.getElementById('file-info');
+        
+        // Inputs
+        const inputs = {
+            cols: document.getElementById('colInput'),
+            rows: document.getElementById('rowInput'),
+            marginTop: document.getElementById('marginTop'),
+            marginBottom: document.getElementById('marginBottom'),
+            marginLeft: document.getElementById('marginLeft'),
+            marginRight: document.getElementById('marginRight'),
+        };
+
+        const displayEls = {
+            totalCount: document.getElementById('total-count'),
+            cellSize: document.getElementById('cell-size')
+        };
+
+        let uploadedFile = null;
+        let originalImgData = { width: 0, height: 0 }; // Store natural dimensions
+
+        // --- Helper Functions ---
+
+        function updateStatus(message, type = 'info') {
+            statusMessage.textContent = message;
+            // Clear previous status classes
+            statusMessage.classList.remove('hidden', 'bg-gray-100', 'text-gray-700', 'bg-green-100', 'text-green-700', 'bg-red-100', 'text-red-700', 'bg-indigo-100', 'text-indigo-700');
+            
+            const styles = {
+                'info': 'bg-gray-100 text-gray-700',
+                'success': 'bg-green-100 text-green-700',
+                'error': 'bg-red-100 text-red-700',
+                'loading': 'bg-indigo-100 text-indigo-700'
+            };
+            
+            if (styles[type]) {
+                statusMessage.classList.add(...styles[type].split(' '));
+            }
+            statusMessage.classList.remove('hidden');
+        }
+
+        const blobToArrayBuffer = (blob) => {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onloadend = () => resolve(reader.result);
+                reader.onerror = reject;
+                reader.readAsArrayBuffer(blob);
+            });
+        };
+
+        // --- Core Preview Logic (The Grid Overlay) ---
+
+        function drawGridPreview() {
+            if (!previewImg.src || originalImgData.width === 0) return;
+
+            // 1. Sync Canvas Size with Displayed Image
+            const displayWidth = previewImg.clientWidth;
+            const displayHeight = previewImg.clientHeight;
+            
+            // Avoid zero-size errors if hidden
+            if (displayWidth === 0 || displayHeight === 0) return;
+
+            overlayCanvas.width = displayWidth;
+            overlayCanvas.height = displayHeight;
+            
+            const ctx = overlayCanvas.getContext('2d');
+            ctx.clearRect(0, 0, displayWidth, displayHeight);
+
+            // 2. Get Values
+            const cols = parseInt(inputs.cols.value) || 1;
+            const rows = parseInt(inputs.rows.value) || 1;
+            const mt = parseInt(inputs.marginTop.value) || 0;
+            const mb = parseInt(inputs.marginBottom.value) || 0;
+            const ml = parseInt(inputs.marginLeft.value) || 0;
+            const mr = parseInt(inputs.marginRight.value) || 0;
+
+            // 3. Calculate Scale Factor (Displayed Pixels / Original Pixels)
+            const scaleX = displayWidth / originalImgData.width;
+            const scaleY = displayHeight / originalImgData.height;
+
+            // 4. Calculate Content Area in Display Coordinates
+            const dispMt = mt * scaleY;
+            const dispMb = mb * scaleY;
+            const dispMl = ml * scaleX;
+            const dispMr = mr * scaleX;
+
+            const contentW = displayWidth - dispMl - dispMr;
+            const contentH = displayHeight - dispMt - dispMb;
+
+            // 5. Draw "Excluded" Areas (Gray Overlay)
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.5)'; // Darken excluded areas
+            // Top rect
+            ctx.fillRect(0, 0, displayWidth, dispMt);
+            // Bottom rect
+            ctx.fillRect(0, displayHeight - dispMb, displayWidth, dispMb);
+            // Left rect (between top/bottom)
+            ctx.fillRect(0, dispMt, dispMl, contentH);
+            // Right rect (between top/bottom)
+            ctx.fillRect(displayWidth - dispMr, dispMt, dispMr, contentH);
+
+            // 6. Draw Grid Lines (Green)
+            if (contentW > 0 && contentH > 0) {
+                const cellW = contentW / cols;
+                const cellH = contentH / rows;
+
+                ctx.strokeStyle = '#00ff00'; // Green grid lines
+                ctx.lineWidth = 1;
+                ctx.beginPath();
+
+                // Vertical lines
+                for (let c = 0; c <= cols; c++) {
+                    const x = dispMl + c * cellW;
+                    ctx.moveTo(x, dispMt);
+                    ctx.lineTo(x, displayHeight - dispMb);
+                }
+
+                // Horizontal lines
+                for (let r = 0; r <= rows; r++) {
+                    const y = dispMt + r * cellH;
+                    ctx.moveTo(dispMl, y);
+                    ctx.lineTo(displayWidth - dispMr, y);
+                }
+                ctx.stroke();
+
+                // Draw bounding box for safe area (Red dashed)
+                ctx.strokeStyle = '#ff0000';
+                ctx.lineWidth = 2;
+                ctx.setLineDash([5, 3]);
+                ctx.strokeRect(dispMl, dispMt, contentW, contentH);
+                ctx.setLineDash([]); // Reset dash
+            }
+
+            // 7. Update Info Text
+            displayEls.totalCount.textContent = cols * rows;
+            const realCellW = Math.round((originalImgData.width - ml - mr) / cols);
+            const realCellH = Math.round((originalImgData.height - mt - mb) / rows);
+            displayEls.cellSize.textContent = `${realCellW} x ${realCellH}`;
+        }
+
+        // Add listeners to all inputs
+        Object.values(inputs).forEach(input => {
+            input.addEventListener('input', drawGridPreview);
+        });
+        
+        // Handle window resize to redraw grid correctly
+        window.addEventListener('resize', drawGridPreview);
+
+
+        // --- File Handling ---
+
+        function handleFiles(files) {
+            if (files.length === 0 || !files[0].type.startsWith('image/')) {
+                updateStatus('请选择一个有效的图片文件。', 'error');
+                return;
+            }
+            
+            uploadedFile = files[0];
+            const reader = new FileReader();
+            reader.onload = function(e) {
+                previewImg.src = e.target.result;
+                // Wait for image to load to get dimensions
+                previewImg.onload = () => {
+                    originalImgData.width = previewImg.naturalWidth;
+                    originalImgData.height = previewImg.naturalHeight;
+                    
+                    fileInfo.textContent = `原始尺寸: ${originalImgData.width} x ${originalImgData.height} px`;
+                    processingArea.classList.remove('hidden');
+                    processBtn.disabled = false;
+                    
+                    // Initial draw
+                    drawGridPreview();
+                    updateStatus('图片已加载，请调整边缘和网格。', 'info');
+                };
+            };
+            reader.readAsDataURL(uploadedFile);
+        }
+
+        fileInput.addEventListener('change', (e) => handleFiles(e.target.files));
+        dropArea.addEventListener('click', () => fileInput.click());
+        
+        ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(eventName => {
+            dropArea.addEventListener(eventName, (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+            }, false);
+        });
+        ['dragenter', 'dragover'].forEach(eventName => dropArea.classList.add('highlight'));
+        ['dragleave', 'drop'].forEach(eventName => dropArea.classList.remove('highlight'));
+        dropArea.addEventListener('drop', (e) => handleFiles(e.dataTransfer.files));
+
+
+        // --- Processing & Zipping ---
+
+        async function processAndZip() {
+            if (!uploadedFile) return;
+
+            // Get settings
+            const cols = parseInt(inputs.cols.value);
+            const rows = parseInt(inputs.rows.value);
+            const mt = parseInt(inputs.marginTop.value);
+            const mb = parseInt(inputs.marginBottom.value);
+            const ml = parseInt(inputs.marginLeft.value);
+            const mr = parseInt(inputs.marginRight.value);
+
+            // Validation
+            if (cols < 1 || rows < 1) {
+                updateStatus('行列数必须大于0。', 'error');
+                return;
+            }
+
+            const contentWidth = originalImgData.width - ml - mr;
+            const contentHeight = originalImgData.height - mt - mb;
+
+            if (contentWidth <= 0 || contentHeight <= 0) {
+                updateStatus('错误：裁剪边缘过大，剩余图片尺寸无效。', 'error');
+                return;
+            }
+
+            updateStatus('🚀 正在处理图片...', 'loading');
+            processBtn.disabled = true;
+
+            const zip = new JSZip();
+            const img = new Image();
+            img.src = URL.createObjectURL(uploadedFile);
+            await new Promise(resolve => img.onload = resolve);
+
+            try {
+                const cellWidth = contentWidth / cols;
+                const cellHeight = contentHeight / rows;
+
+                // Create temp canvas
+                const tempCanvas = document.createElement('canvas');
+                tempCanvas.width = cellWidth;
+                tempCanvas.height = cellHeight;
+                const tempCtx = tempCanvas.getContext('2d');
+
+                let count = 0;
+                for (let r = 0; r < rows; r++) {
+                    for (let c = 0; c < cols; c++) {
+                        tempCtx.clearRect(0, 0, cellWidth, cellHeight);
+
+                        // Source coordinates must include margin offsets
+                        const srcX = ml + (c * cellWidth);
+                        const srcY = mt + (r * cellHeight);
+
+                        tempCtx.drawImage(
+                            img,
+                            srcX, srcY,             // Source X, Y
+                            cellWidth, cellHeight,  // Source W, H
+                            0, 0,                   // Dest X, Y
+                            cellWidth, cellHeight   // Dest W, H
+                        );
+
+                        const blob = await new Promise(resolve => tempCanvas.toBlob(resolve, 'image/png'));
+                        if (blob) {
+                            const buffer = await blobToArrayBuffer(blob);
+                            // Filename: row_col.png
+                            zip.file(`${r+1}_${c+1}.png`, buffer);
+                            count++;
+                        }
+                    }
+                }
+
+                const zipBlob = await zip.generateAsync({ type: "blob" });
+                
+                // Download
+                const url = URL.createObjectURL(zipBlob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `emojis_${cols}x${rows}_cropped.zip`;
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                URL.revokeObjectURL(url);
+                
+                updateStatus(`✅ 成功！已生成 ${count} 张图片并下载。`, 'success');
+
+            } catch (error) {
+                console.error(error);
+                updateStatus('处理失败: ' + error.message, 'error');
+            } finally {
+                processBtn.disabled = false;
+                URL.revokeObjectURL(img.src);
+            }
+        }
+        
+        // Connect button
+        processBtn.addEventListener('click', processAndZip);
+
+        // Init icons
+        if (typeof lucide !== 'undefined') lucide.createIcons();
+
+    </script>
+</body>
+</html>
